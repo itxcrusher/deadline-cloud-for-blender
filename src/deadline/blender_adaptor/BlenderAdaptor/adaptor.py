@@ -61,6 +61,22 @@ _OUT_OF_MEMORY_REGEXES = [
     re.compile(_ERROR_START + r"cblCudaReconfigureLocalMemory failed with out of memory"),
 ]
 
+# What fails a task that sets strict_error_checking.
+_STRICT_ERROR_REGEXES = [
+    # Python, and Blender's reports.
+    re.compile(".*Exception:.*|.*Error:.*|.*Warning.*"),
+    # Blender 5's log: "<time>  <type> | ERROR <message>". Matching from the time on keeps names
+    # further along a line from failing a render. The skipped warnings say that a GPU driver is
+    # missing or too old. Cycles looks for every GPU type when a job asks for a GPU, so a worker
+    # without AMD's driver always logs one.
+    re.compile(
+        r"^[\d:.]+ +"
+        r"(?!cycles +\| WARNING (?:(?:CUEW|HIPEW|OptiX) initialization failed|(?:HIP d|D)river version"
+        r"|Error getting driver version|Unable to parse unknown Intel GPU driver version))"
+        r"\S+ *\| (?:ERROR|WARNING) .*"
+    ),
+]
+
 
 def _check_for_exception(func: Callable) -> Callable:
     """
@@ -205,16 +221,16 @@ class BlenderAdaptor(Adaptor[AdaptorConfiguration]):
             re.compile(r"^Fra:.*Rendering\s(\d+)\s/\s(\d+)\ssamples$"),  # Eevee
             # Workbench renderer has no progress output
         ]
-        error_regexes = [re.compile(".*Exception:.*|.*Error:.*|.*Warning.*")]
         # Capture the major minor patch version.
         version_regexes = [re.compile("BlenderClient: Blender Version ([0-9]+.[0-9]+.[0-9]+)")]
 
         callback_list.append(RegexCallback(completed_regexes, self._handle_complete))
         callback_list.append(RegexCallback(progress_regexes, self._handle_progress))
-        if self.init_data.get("strict_error_checking", False):
-            callback_list.append(RegexCallback(error_regexes, self._handle_error))
-        callback_list.append(RegexCallback(version_regexes, self._handle_version))
+        # Before the strict callback, which also matches these lines. The first error is kept.
         callback_list.append(RegexCallback(_OUT_OF_MEMORY_REGEXES, self._handle_out_of_memory))
+        if self.init_data.get("strict_error_checking", False):
+            callback_list.append(RegexCallback(_STRICT_ERROR_REGEXES, self._handle_error))
+        callback_list.append(RegexCallback(version_regexes, self._handle_version))
 
         return callback_list
 
@@ -242,14 +258,13 @@ class BlenderAdaptor(Adaptor[AdaptorConfiguration]):
 
     def _handle_error(self, match: re.Match) -> None:
         """
-        Callback for stdout that indicates an error or warning.
+        Callback for stdout and stderr that indicates an error or warning. Fails the task. Keeps an
+        earlier error if one is set.
         Args:
             match (re.Match): The match object from the regex pattern that was matched the message
-
-        Raises:
-            RuntimeError: Always raises a runtime error to halt the adaptor.
         """
-        self._exc_info = RuntimeError(f"Blender Encountered an Error: {match.group(0)}")
+        if self._exc_info is None:
+            self._exc_info = RuntimeError(f"Blender Encountered an Error: {match.group(0)}")
 
     def _handle_out_of_memory(self, match: re.Match) -> None:
         """

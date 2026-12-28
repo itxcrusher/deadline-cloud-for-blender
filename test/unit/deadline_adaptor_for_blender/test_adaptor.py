@@ -434,6 +434,164 @@ class TestBlenderAdaptor:
         assert mock_sleep.call_count == len(before) + 1
         assert blender.is_running
 
+    # Errors and warnings that fail a task with strict_error_checking, in each format.
+    strict_error_params = [
+        pytest.param("RuntimeError: Error: Cannot render", id="PythonException"),
+        pytest.param("Error: Cannot render, no camera", id="ReportError"),
+        pytest.param(
+            "Warning: Unable to open '/library.blend': No such file or directory",
+            id="ReportWarning",
+        ),
+        pytest.param(
+            "00:12.345  reports          | ERROR Cannot render, no camera",
+            id="LoggedReportError-Blender5",
+        ),
+        pytest.param(
+            "00:54.092  cycles           | WARNING Maximum number of closures exceeded: 97 > 64",
+            id="CyclesWarning-Blender5",
+        ),
+        pytest.param(
+            "00:54.443  cycles           | ERROR Image file '/textures/example_height.dds' does not exist.",
+            id="MissingImage-Blender5.0",
+        ),
+        pytest.param(
+            "00:12.345  cycles           | WARNING Image file /textures/example.png does not exist.",
+            id="MissingImage-Blender5.3",
+        ),
+        pytest.param(
+            "00:12.345  cycles           | WARNING Image file /textures/driver version 2.png does not exist.",
+            id="NameContainingADriverMessage-Blender5.3",
+        ),
+        pytest.param(
+            "01:00:12.345  cycles           | ERROR Failed to load 1 image files",
+            id="AfterAnHour-Blender5",
+        ),
+        pytest.param("00:12.345  a.type.longer.than.16 | ERROR Failed", id="LongLogType-Blender5"),
+    ]
+
+    # Ordinary lines, and the warnings that Cycles logs for each GPU driver that is missing or old.
+    not_strict_error_params = [
+        pytest.param(
+            "00:05.380  cycles           | WARNING HIPEW initialization failed: Error opening HIP dynamic library",
+            id="NoHIPDriver",
+        ),
+        pytest.param(
+            "00:05.380  cycles           | WARNING CUEW initialization failed: Error opening the library",
+            id="NoCUDADriver",
+        ),
+        pytest.param(
+            "00:05.380  cycles           | WARNING OptiX initialization failed with error code 7804",
+            id="NoOptiXDriver",
+        ),
+        pytest.param(
+            "00:05.380  cycles           | WARNING Driver version is too old",
+            id="OldHIPDriver-Blender5.0",
+        ),
+        pytest.param(
+            "00:05.380  cycles           | WARNING HIP driver version is too old",
+            id="OldHIPDriver-Blender5.3",
+        ),
+        pytest.param(
+            "00:05.380  cycles           | WARNING Error getting driver version: Unknown error",
+            id="UnknownHIPDriver",
+        ),
+        pytest.param(
+            '00:05.380  cycles           | WARNING Driver version for device "Intel(R) Arc(TM) A770" is too old.',
+            id="OldIntelDriver",
+        ),
+        pytest.param(
+            "00:12.345  render           | Saved: '/output/a | ERROR b.png'",
+            id="NameContainingASeverity-Blender5",
+        ),
+        pytest.param("Saved: '/output/a | ERROR b.png'", id="SavedFile-Blender4"),
+        pytest.param(
+            'Performing action: {"name": "camera", "args": {"camera": "Cam | ERROR 1"}}',
+            id="ClientLine",
+        ),
+        pytest.param(
+            "Fra:1 Mem:48.09M (Peak 48.09M) | Time:00:03.01 | ERROR scene, ViewLayer | Sample 1/4",
+            id="NameContainingASeverity-Blender4",
+        ),
+        pytest.param(
+            "                            | Error launching work to RTX",
+            id="ContinuationLine-Blender5",
+        ),
+    ]
+
+    @pytest.mark.parametrize("line", strict_error_params)
+    def test_strict_error_checking_fails_on_errors_and_warnings(
+        self, line: str, init_data: dict
+    ) -> None:
+        """
+        Tests that an error or warning from Python, a Blender report or Blender 5's log fails the
+        task when strict_error_checking is set, and only then
+        """
+        # GIVEN
+        strict = BlenderAdaptor({**init_data, "strict_error_checking": True})
+        not_strict = BlenderAdaptor(init_data)
+
+        # WHEN
+        for adaptor in (strict, not_strict):
+            handler = RegexHandler(adaptor._get_regex_callbacks())
+            handler.emit(logging.makeLogRecord({"msg": line}))
+
+        # THEN
+        assert str(strict._exc_info) == f"Blender Encountered an Error: {line}"
+        assert not_strict._exc_info is None
+
+    @pytest.mark.parametrize("line", not_strict_error_params)
+    def test_strict_error_checking_ignores_other_output(self, line: str, init_data: dict) -> None:
+        """
+        Tests that strict_error_checking does not fail the task on ordinary lines, or on the
+        warnings about GPU drivers that are missing or too old
+        """
+        # GIVEN
+        adaptor = BlenderAdaptor({**init_data, "strict_error_checking": True})
+        handler = RegexHandler(adaptor._get_regex_callbacks())
+
+        # WHEN
+        handler.emit(logging.makeLogRecord({"msg": line}))
+
+        # THEN
+        assert adaptor._exc_info is None
+
+    @pytest.mark.parametrize("stream, line", out_of_memory_params)
+    def test_strict_error_checking_keeps_the_out_of_memory_message(
+        self, stream: str, line: str, init_data: dict
+    ) -> None:
+        """
+        Tests that an out-of-memory error has the same message with and without
+        strict_error_checking, which also matches most of these lines
+        """
+        # GIVEN
+        adaptor = BlenderAdaptor({**init_data, "strict_error_checking": True})
+        handler = RegexHandler(adaptor._get_regex_callbacks())
+
+        # WHEN
+        handler.emit(logging.makeLogRecord({"msg": line}))
+
+        # THEN
+        assert str(adaptor._exc_info) == f"Blender ran out of memory: {line}"
+
+    def test_strict_error_checking_reports_the_first_error(self, init_data: dict) -> None:
+        """
+        Tests that the task's error is the first line that Blender 5.3 logs for a missing image,
+        which names the file, and not the line that follows it
+        """
+        # GIVEN
+        adaptor = BlenderAdaptor({**init_data, "strict_error_checking": True})
+        handler = RegexHandler(adaptor._get_regex_callbacks())
+        first = (
+            "00:00.406  cycles           | WARNING Image file /textures/example.png does not exist."
+        )
+
+        # WHEN
+        for line in (first, "00:00.409  cycles           | ERROR Failed to load 1 image files"):
+            handler.emit(logging.makeLogRecord({"msg": line}))
+
+        # THEN
+        assert str(adaptor._exc_info) == f"Blender Encountered an Error: {first}"
+
     def test_observed_output_around_the_error_does_not_fail_the_task(
         self, observed_output: dict[str, list[str]], init_data: dict
     ) -> None:

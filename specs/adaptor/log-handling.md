@@ -59,19 +59,21 @@ works whichever stream a Blender release uses.
 
 ## Patterns
 
-`_get_regex_callbacks` builds this list once, when Blender starts:
+`_get_regex_callbacks` builds this list once, when Blender starts. The rows are in list order, and
+the numbers are those of the sections below:
 
 | # | Callback | Pattern | Registered | Effect |
 |---|----------|---------|------------|--------|
 | 1 | `_handle_complete` | `BlenderClient: Finished Rendering Frame [0-9]+` | Always | The frame is done: progress 100, and `on_run` stops waiting |
 | 2 | `_handle_progress` | `^Fra:.*Sample\s(\d+)\/(\d+)$` (Cycles), `^Fra:.*Rendering\s(\d+)\s/\s(\d+)\ssamples$` (EEVEE) | Always | Progress becomes ⌊N ÷ M × 100⌋ |
-| 3 | `_handle_error` | `.*Exception:.*\|.*Error:.*\|.*Warning.*` | Only when init-data has `strict_error_checking: true` | Fails the task |
-| 4 | `_handle_version` | `BlenderClient: Blender Version ([0-9]+.[0-9]+.[0-9]+)` | Always | Records the Blender version for telemetry |
 | 5 | `_handle_out_of_memory` | `_OUT_OF_MEMORY_REGEXES` | Always | Fails the task |
+| 3 | `_handle_error` | `_STRICT_ERROR_REGEXES` | Only when init-data has `strict_error_checking: true` | Fails the task |
+| 4 | `_handle_version` | `BlenderClient: Blender Version ([0-9]+.[0-9]+.[0-9]+)` | Always | Records the Blender version for telemetry |
 
-Keep this order: the unit tests read the progress callback at index 1. A line that matches no
-pattern is only logged. The adaptor has no progress pattern for Workbench, so a Workbench frame
-goes from 0 straight to 100.
+Keep this order. The unit tests read the progress callback at index 1. In strict mode an
+out-of-memory line can match patterns 5 and 3, and the first error is kept, so 5 comes first. A line
+that matches no pattern is only logged. The adaptor has no progress pattern for Workbench, so a
+Workbench frame goes from 0 straight to 100.
 
 ### 1. Frame complete
 
@@ -163,15 +165,19 @@ job template defines a `StrictErrorChecking` parameter but does not pass it to i
 from the default template never register this callback.
 
 **Behavior.** `_handle_error` sets `_exc_info` to
-`RuntimeError("Blender Encountered an Error: <line>")`, replacing any earlier error. The task fails
-at the next check. `.*Warning.*` matches the word anywhere in a line, so a warning also fails the
-task.
+`RuntimeError("Blender Encountered an Error: <line>")`, unless an error is already set. The task
+fails at the next check. A warning also fails the task.
+
+| Text | Where it matches |
+|------|------------------|
+| `Exception:`, `Error:` and `Warning`: Python's exceptions and warnings, and Blender's reports | Anywhere in a line |
+| `ERROR` and `WARNING`: Blender 5's log, for any log type | Only as the severity of a log line, `<time>  <type> \| ERROR <message>`, so a name that contains the words does not match |
 
 **Text sources.**
 
 - **Python.** Exceptions and warnings, in CPython's format: the last line of a traceback
   (`RuntimeError: ...`, `Exception: ...`) and `<Category>Warning:` lines.
-- **Blender 4.x reports.** These print as `Error: <message>` and `Warning: <message>`
+- **Blender's reports.** On Blender 4.x these print as `Error: <message>` and `Warning: <message>`
   ([4.0 report.cc#L92](https://github.com/blender/blender/blob/v4.0.0/source/blender/blenkernel/intern/report.cc#L92),
   with the type names at [#L38](https://github.com/blender/blender/blob/v4.0.0/source/blender/blenkernel/intern/report.cc#L38)
   and [#L40](https://github.com/blender/blender/blob/v4.0.0/source/blender/blenkernel/intern/report.cc#L40);
@@ -180,15 +186,46 @@ task.
   ([bpy_operator.cc#L238](https://github.com/blender/blender/blob/v4.0.0/source/blender/python/intern/bpy_operator.cc#L238))
   and raises the errors as a Python `RuntimeError` when it returns
   ([#L257](https://github.com/blender/blender/blob/v4.0.0/source/blender/python/intern/bpy_operator.cc#L257)).
-- **Blender 5.x.** CLOG writes severities in capitals, `ERROR` and `WARNING`
+  Blender 5 also prints the reports of such an operator as `Error: <message>` and
+  `Warning: <message>`
+  ([5.0 bpy_operator.cc#L262](https://github.com/blender/blender/blob/v5.0.0/source/blender/python/intern/bpy_operator.cc#L262),
+  [5.3 bpy_operator_function.cc#L342](https://github.com/blender/blender/blob/v5.3.0/source/blender/python/intern/bpy_operator_function.cc#L342)).
+- **Blender 5's log.** CLOG writes severities in capitals, `ERROR` and `WARNING`
   ([clog.cc#L327](https://github.com/blender/blender/blob/v5.0.0/intern/clog/clog.cc#L327),
-  [#L329](https://github.com/blender/blender/blob/v5.0.0/intern/clog/clog.cc#L329)), and reports
-  go through CLOG log type `reports`
+  [#L329](https://github.com/blender/blender/blob/v5.0.0/intern/clog/clog.cc#L329)), and other
+  reports go through CLOG log type `reports`
   ([report.cc#L31](https://github.com/blender/blender/blob/v5.0.0/source/blender/blenkernel/intern/report.cc#L31),
   [#L160](https://github.com/blender/blender/blob/v5.0.0/source/blender/blenkernel/intern/report.cc#L160)).
-  The case-sensitive pattern matches neither. On Blender 5, strict mode fails only on Python
-  exceptions and warnings, and on text that itself contains `Error:` or `Warning`. No line of the
-  observed Blender 5.0 failure in [Example](#example-blender-50-gpu-out-of-memory) matches it.
+  The words are the same in every 5.x release
+  ([5.2 #L324](https://github.com/blender/blender/blob/v5.2.0/intern/clog/clog.cc#L324),
+  [#L326](https://github.com/blender/blender/blob/v5.2.0/intern/clog/clog.cc#L326)).
+  [Output format](#output-format-by-blender-release) describes the whole line.
+
+**Not matched, on purpose: a GPU driver that is missing or too old.** When a Cycles job asks for a
+GPU, the client calls `refresh_devices`, which looks for every GPU type. Blender 5 logs a warning
+for some of the drivers that are missing or too old, and always for a missing AMD driver. Without
+this exception strict mode would fail every such job on a worker without AMD's driver. The observed
+output in [Example](#example-blender-50-gpu-out-of-memory) has this warning. Blender 4.x logs the
+same messages only with `--debug-cycles` or `--verbose`
+([4.0 hip/device.cpp#L61](https://github.com/blender/blender/blob/v4.0.0/intern/cycles/device/hip/device.cpp#L61),
+[4.1 #L63](https://github.com/blender/blender/blob/v4.1.0/intern/cycles/device/hip/device.cpp#L63),
+[4.4 #L70](https://github.com/blender/blender/blob/v4.4.0/intern/cycles/device/hip/device.cpp#L70)).
+
+| `cycles` warning | 5.0 | 5.3 |
+|------------------|-----|-----|
+| `CUEW initialization failed: …` | [cuda/device.cpp#L53](https://github.com/blender/blender/blob/v5.0.0/intern/cycles/device/cuda/device.cpp#L53) | [#L54](https://github.com/blender/blender/blob/v5.3.0/intern/cycles/device/cuda/device.cpp#L54) |
+| `OptiX initialization failed …` | [optix/device.cpp#L47](https://github.com/blender/blender/blob/v5.0.0/intern/cycles/device/optix/device.cpp#L47), [#L52](https://github.com/blender/blender/blob/v5.0.0/intern/cycles/device/optix/device.cpp#L52) | [#L50](https://github.com/blender/blender/blob/v5.3.0/intern/cycles/device/optix/device.cpp#L50), [#L58](https://github.com/blender/blender/blob/v5.3.0/intern/cycles/device/optix/device.cpp#L58) |
+| `HIPEW initialization failed: …` | [hip/device.cpp#L62](https://github.com/blender/blender/blob/v5.0.0/intern/cycles/device/hip/device.cpp#L62), [#L65](https://github.com/blender/blender/blob/v5.0.0/intern/cycles/device/hip/device.cpp#L65), [#L69](https://github.com/blender/blender/blob/v5.0.0/intern/cycles/device/hip/device.cpp#L69) | [#L72](https://github.com/blender/blender/blob/v5.3.0/intern/cycles/device/hip/device.cpp#L72), [#L75](https://github.com/blender/blender/blob/v5.3.0/intern/cycles/device/hip/device.cpp#L75), [#L82](https://github.com/blender/blender/blob/v5.3.0/intern/cycles/device/hip/device.cpp#L82) |
+| `Driver version is too old`, in 5.3 `HIP driver version is too old` | [hip/device.cpp#L45](https://github.com/blender/blender/blob/v5.0.0/intern/cycles/device/hip/device.cpp#L45) | [#L48](https://github.com/blender/blender/blob/v5.3.0/intern/cycles/device/hip/device.cpp#L48) |
+| `Error getting driver version: …` (HIP) | [hip/util.cpp#L54](https://github.com/blender/blender/blob/v5.0.0/intern/cycles/device/hip/util.cpp#L54) | [#L52](https://github.com/blender/blender/blob/v5.3.0/intern/cycles/device/hip/util.cpp#L52) |
+| `Driver version for device "…" is too old. …` (oneAPI) | [oneapi/device_impl.cpp#L1527](https://github.com/blender/blender/blob/v5.0.0/intern/cycles/device/oneapi/device_impl.cpp#L1527) | [#L1570](https://github.com/blender/blender/blob/v5.3.0/intern/cycles/device/oneapi/device_impl.cpp#L1570) |
+| `Unable to parse unknown Intel GPU driver version. …` | [oneapi/device_impl.cpp#L1433](https://github.com/blender/blender/blob/v5.0.0/intern/cycles/device/oneapi/device_impl.cpp#L1433) | [#L1466](https://github.com/blender/blender/blob/v5.3.0/intern/cycles/device/oneapi/device_impl.cpp#L1466) |
+
+The exception also covers the driver of the GPU type that the job asked for. Such a job renders on
+another GPU or on the CPU, with and without strict error checking. Other warnings about a GPU fail
+the task, even for a GPU type that the job did not ask for. Examples are oneAPI's `An error has been
+encountered while enumerating SYCL devices` and, from 5.3, `Device "…" does not support bindless
+images`.
 
 ### 4. Blender version
 
@@ -278,8 +315,8 @@ lowercase `out of memory`, which would match third-party messages like OIDN's.
 
 ## How a failure reaches the task
 
-1. A failing callback stores a `RuntimeError` in `_exc_info`. `_handle_out_of_memory` keeps an
-   earlier error; `_handle_error` replaces it.
+1. A failing callback stores a `RuntimeError` in `_exc_info`, and keeps an earlier error if one is
+   set. One fault can print several errors, and the first one usually names it.
 2. `_has_exception` raises `_exc_info` unless cleanup is running.
 3. `on_start` checks it every 0.1 s while init actions are queued. `on_run` checks it every 0.1 s
    until the frame completes. Raising from `on_run` fails the task with the exception's message,
@@ -309,7 +346,7 @@ lowercase `out of memory`, which would match third-party messages like OIDN's.
 | Cycles device errors (`Device::set_error`) | The bare message on stderr ([device.h#L171](https://github.com/blender/blender/blob/v4.0.0/intern/cycles/device/device.h#L171)) | `LOG_ERROR` ([device.cpp#L57](https://github.com/blender/blender/blob/v5.0.0/intern/cycles/device/device.cpp#L57)) through CLOG log type `cycles` ([logging.cpp#L10](https://github.com/blender/blender/blob/v5.0.0/intern/cycles/blender/logging.cpp#L10), set up at startup by [creator.cc#L520](https://github.com/blender/blender/blob/v5.0.0/source/creator/creator.cc#L520)), on stdout |
 | Cycles log lines | glog on stderr ([log.cpp#L36](https://github.com/blender/blender/blob/v4.0.0/intern/cycles/util/log.cpp#L36)): `E0101 00:12:34.567890 12345 device_impl.cpp:74] <message>` ([logging.cc#L1281](https://github.com/blender/blender/blob/v4.0.0/extern/glog/src/logging.cc#L1281)–[#L1293](https://github.com/blender/blender/blob/v4.0.0/extern/glog/src/logging.cc#L1293)) | CLOG, as below |
 | GPU documentation hint after a device's first error | stderr ([cuda/device_impl.cpp#L49](https://github.com/blender/blender/blob/v4.0.0/intern/cycles/device/cuda/device_impl.cpp#L49)) | `LOG_ERROR` ([#L52](https://github.com/blender/blender/blob/v5.0.0/intern/cycles/device/cuda/device_impl.cpp#L52)) |
-| Reports | `Error: <message>` on stdout ([report.cc#L92](https://github.com/blender/blender/blob/v4.0.0/source/blender/blenkernel/intern/report.cc#L92)) | CLOG log type `reports` ([report.cc#L31](https://github.com/blender/blender/blob/v5.0.0/source/blender/blenkernel/intern/report.cc#L31)) |
+| Reports, other than those of an operator that Python runs | `Error: <message>` on stdout ([report.cc#L92](https://github.com/blender/blender/blob/v4.0.0/source/blender/blenkernel/intern/report.cc#L92)) | CLOG log type `reports` ([report.cc#L31](https://github.com/blender/blender/blob/v5.0.0/source/blender/blenkernel/intern/report.cc#L31)) |
 
 A Blender 5 CLOG line is `<time>  <type> | <SEVERITY> <message>`, for example
 `01:37.974  cycles           | ERROR Out of memory`:
@@ -342,11 +379,14 @@ stopped rendering and never exited.
 | A, CUDA | `01:37.974  cycles           \| ERROR Out of memory` |
 | B, OptiX | `02:03.969  cycles           \| ERROR cblCudaReconfigureLocalMemory failed with out of memory` |
 
-No other line in the file matches any pattern. That covers the warnings and the missing-image error
-printed before the failure. It also covers the lines printed after it: `Illegal address`, the
-documentation hint and its continuation lines, `Failed to query command list event`,
-`Error launching work to RTX` and `OPTIX_ERROR_CUDA_ERROR`. The unit tests replay the file through
-the adaptor's output handler.
+Without strict error checking, no other line in the file matches any pattern. That covers the
+warnings and the missing-image error printed before the failure. It also covers the lines printed
+after it: `Illegal address`, the documentation hint and its continuation lines, `Failed to query
+command list event`, `Error launching work to RTX` and `OPTIX_ERROR_CUDA_ERROR`. The unit tests
+replay the file through the adaptor's output handler.
+
+With strict error checking, a USD, closure or missing-image line fails the task before it runs out
+of memory.
 
 ## Known gaps
 
@@ -354,8 +394,8 @@ the adaptor's output handler.
 |-----|--------|-----|
 | Blender 5 prints no render status line | No progress updates on Blender 5; a frame goes from 0 to 100 | [Pattern 2](#2-render-progress) |
 | EEVEE Next in 4.2.0 prints no per-sample status | No EEVEE progress on 4.2.0 | [Pattern 2](#2-render-progress) |
-| Blender 5 writes `ERROR` and `WARNING` in capitals | Strict mode misses Blender 5's own errors and warnings | [Pattern 3](#3-strict-error-checking) |
 | Blender 4.x relays OptiX messages only with `--debug-cycles` or `--verbose` ([device_impl.cpp#L75](https://github.com/blender/blender/blob/v4.0.0/intern/cycles/device/optix/device_impl.cpp#L75)) | The OptiX out-of-memory message is not seen on 4.x | [Pattern 5](#5-out-of-memory) |
+| Blender 4.x's log writes `WARN (<type>): …` and `ERROR (<type>): …` ([clog.c#L247](https://github.com/blender/blender/blob/v4.0.0/intern/clog/clog.c#L247)) | Strict mode misses these lines on 4.x | [Pattern 3](#3-strict-error-checking) |
 | A reader thread raises once `_exc_info` is set | That stream stops being read; cleanup still terminates Blender | [How a failure reaches the task](#how-a-failure-reaches-the-task) |
 
 ## Changing this behavior
